@@ -1,0 +1,313 @@
+rules_version = '2';
+
+// Data model
+//   groups/{groupId}                 name, code, budget, drawDate, exchangeDate,
+//                                    organizerId, organizerName, status,
+//                                    memberIds[], memberCount, createdAt
+//   groups/{groupId}/members/{uid}   name, photoURL, joinedAt
+//   groups/{groupId}/wishlists/{uid} wishes[]   (copy of your list for this group)
+//   users/{uid}                      wishes[], updatedAt  (your own wish list)
+//   codes/{CODE}                     groupId   (6-char join code -> group)
+//
+//   groups/{groupId}.status          'open' → 'drawn' (organizer opens the hat)
+//   groups/{groupId}.drawnCount      how many people have drawn so far
+//
+// The hat: everyone sits in a hidden circle and gives to the next seat.
+// When the organizer opens the hat, their phone seats everyone at once (so
+// every present opens straight away). Older groups opened with drawnCount 0
+// let each member take their own seat instead; that still works.
+//   groups/{groupId}/seats/{uid}       position   (only you can read yours)
+//   groups/{groupId}/positions/{n}     uid, name  (readable only by whoever sits
+//                                                  at n, and by the seat before n)
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function me() {
+      return request.auth.uid;
+    }
+
+    function groupPath(groupId) {
+      return /databases/$(database)/documents/groups/$(groupId);
+    }
+
+    function codePath(code) {
+      return /databases/$(database)/documents/codes/$(code);
+    }
+
+    function memberPath(groupId, uid) {
+      return /databases/$(database)/documents/groups/$(groupId)/members/$(uid);
+    }
+
+    function seatPath(groupId, uid) {
+      return /databases/$(database)/documents/groups/$(groupId)/seats/$(uid);
+    }
+
+    function positionPath(groupId, n) {
+      return /databases/$(database)/documents/groups/$(groupId)/positions/$(string(n));
+    }
+
+    // The seat after yours: the person you give to.
+    function nextPosition(groupId) {
+      return (get(seatPath(groupId, me())).data.position + 1) % get(groupPath(groupId)).data.memberCount;
+    }
+
+    // Deleting a whole group: the organizer removes it and everything in it in
+    // one batch. Each piece may go only if the group goes too.
+    function deletingGroup(groupId) {
+      return signedIn()
+        && get(groupPath(groupId)).data.organizerId == me()
+        && !existsAfter(groupPath(groupId));
+    }
+
+    // Seating everyone: only in the organizer's batch that opens the hat.
+    function openingHat(groupId) {
+      return signedIn()
+        && get(groupPath(groupId)).data.organizerId == me()
+        && get(groupPath(groupId)).data.status == 'open'
+        && getAfter(groupPath(groupId)).data.status == 'drawn';
+    }
+
+    // Removing someone: the organizer takes them out of the group (before the
+    // hat opens), along with their member entry and wish list copy.
+    function removingMember(groupId, uid) {
+      return signedIn()
+        && uid != me()
+        && get(groupPath(groupId)).data.organizerId == me()
+        && get(groupPath(groupId)).data.status == 'open'
+        && uid in get(groupPath(groupId)).data.memberIds
+        && !(uid in getAfter(groupPath(groupId)).data.memberIds);
+    }
+
+    function isDate(v) {
+      return v is string && v.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function validGroupFields(g) {
+      return g.keys().hasOnly(['name', 'code', 'budget', 'drawDate', 'exchangeDate', 'organizerId',
+                               'organizerName', 'status', 'memberIds', 'memberCount', 'createdAt'])
+        && g.name is string && g.name.size() > 0 && g.name.size() <= 60
+        && g.code is string && g.code.matches('^[A-Z0-9]{6}$')
+        && g.budget is int && g.budget >= 0 && g.budget <= 100000
+        && (!('drawDate' in g) || isDate(g.drawDate))   // dates are optional
+        && (!('exchangeDate' in g) || isDate(g.exchangeDate))
+        && g.organizerName is string && g.organizerName.size() <= 100;
+    }
+
+    // A wish list: up to 10 strings of up to 100 characters.
+    // (Rules have no loops, so each slot is checked on its own.)
+    function validWish(w, i) {
+      return w.size() <= i || (w[i] is string && w[i].size() > 0 && w[i].size() <= 100);
+    }
+    function validWishes(w) {
+      return w is list && w.size() <= 10
+        && validWish(w, 0) && validWish(w, 1) && validWish(w, 2) && validWish(w, 3) && validWish(w, 4)
+        && validWish(w, 5) && validWish(w, 6) && validWish(w, 7) && validWish(w, 8) && validWish(w, 9);
+    }
+
+    // Your own wish list: only you can read or change it.
+    match /users/{uid} {
+      allow read: if signedIn() && uid == me();
+      allow write: if signedIn() && uid == me()
+        && request.resource.data.keys().hasOnly(['wishes', 'updatedAt'])
+        && validWishes(request.resource.data.wishes)
+        && request.resource.data.updatedAt == request.time;
+
+      // Groups where you've already unwrapped your gift. Only you.
+      match /revealed/{groupId} {
+        allow read, delete: if signedIn() && uid == me();
+        allow create, update: if signedIn() && uid == me()
+          && request.resource.data.keys().hasOnly(['at'])
+          && request.resource.data.at == request.time;
+      }
+    }
+
+    // Join codes: anyone signed in can look up one code (no listing),
+    // and a code is only ever written together with its brand-new group.
+    match /codes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['groupId'])
+        && !exists(groupPath(request.resource.data.groupId))
+        && getAfter(groupPath(request.resource.data.groupId)).data.code == code
+        && getAfter(groupPath(request.resource.data.groupId)).data.organizerId == me();
+      allow update: if false;
+      allow delete: if signedIn()
+        && get(groupPath(resource.data.groupId)).data.organizerId == me()
+        && !existsAfter(groupPath(resource.data.groupId));
+    }
+
+    match /groups/{groupId} {
+      // Group details are visible to anyone who has the group's id (they got
+      // it from a code), so the Join screen can preview before joining.
+      allow get: if signedIn();
+
+      // Home lists only groups you belong to.
+      allow list: if signedIn() && me() in resource.data.memberIds;
+
+      allow create: if signedIn()
+        && validGroupFields(request.resource.data)
+        && request.resource.data.organizerId == me()
+        && request.resource.data.status == 'open'
+        && request.resource.data.memberIds == [me()]
+        && request.resource.data.memberCount == 1
+        && request.resource.data.createdAt == request.time
+        && getAfter(codePath(request.resource.data.code)).data.groupId == groupId
+        && existsAfter(memberPath(groupId, me()));
+
+      // Joining: add exactly yourself, while names haven't been drawn.
+      function isJoin() {
+        return resource.data.status == 'open'
+          && !(me() in resource.data.memberIds)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'memberCount'])
+          && request.resource.data.memberIds == resource.data.memberIds.concat([me()])
+          && request.resource.data.memberCount == resource.data.memberCount + 1
+          && existsAfter(memberPath(groupId, me()));
+      }
+
+      // Opening the hat: organizer only, with at least 3 people. After this
+      // nobody can join (isJoin needs status 'open'). Everyone is seated in
+      // the same batch (drawnCount == memberCount), or, as older versions of
+      // the app did, nobody is yet (drawnCount 0) and each person draws.
+      function isOpenHat() {
+        return resource.data.organizerId == me()
+          && resource.data.status == 'open'
+          && resource.data.memberCount >= 3
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'drawnCount', 'drawnAt'])
+          && request.resource.data.status == 'drawn'
+          && ((request.resource.data.drawnCount == resource.data.memberCount
+              && existsAfter(seatPath(groupId, me())))
+            || request.resource.data.drawnCount == 0)
+          && request.resource.data.drawnAt == request.time;
+      }
+
+      // Removing a member: exactly one person (never the organizer), before
+      // the hat opens, together with their member entry.
+      function isRemoveMember() {
+        let removed = resource.data.memberIds.removeAll(request.resource.data.memberIds);
+        return resource.data.organizerId == me()
+          && resource.data.status == 'open'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'memberCount'])
+          && removed.size() == 1
+          && removed[0] != me()
+          && request.resource.data.memberIds.size() == resource.data.memberIds.size() - 1
+          && request.resource.data.memberCount == resource.data.memberCount - 1
+          && !existsAfter(memberPath(groupId, removed[0]));
+      }
+
+      // Drawing from the hat bumps the public count by one, together with
+      // taking your (first and only) seat.
+      function isCountDraw() {
+        return resource.data.status == 'drawn'
+          && me() in resource.data.memberIds
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['drawnCount'])
+          && request.resource.data.drawnCount == resource.data.drawnCount + 1
+          && !exists(seatPath(groupId, me()))
+          && existsAfter(seatPath(groupId, me()));
+      }
+
+      // Editing: the organizer can change the name, budget and dates at any
+      // time (dates can be cleared). Nothing else.
+      function isEditDetails() {
+        let g = request.resource.data;
+        return resource.data.organizerId == me()
+          && g.diff(resource.data).affectedKeys().hasOnly(['name', 'budget', 'drawDate', 'exchangeDate'])
+          && g.name is string && g.name.size() > 0 && g.name.size() <= 60
+          && g.budget is int && g.budget >= 0 && g.budget <= 100000
+          && (!('drawDate' in g) || isDate(g.drawDate))
+          && (!('exchangeDate' in g) || isDate(g.exchangeDate));
+      }
+
+      allow update: if signedIn() && (isJoin() || isOpenHat() || isCountDraw() || isEditDetails() || isRemoveMember());
+
+      // Deleting: organizer only, together with its join code.
+      allow delete: if signedIn()
+        && resource.data.organizerId == me()
+        && !existsAfter(codePath(resource.data.code));
+
+      // Member names are visible only to other members.
+      match /members/{uid} {
+        allow read: if signedIn() && me() in get(groupPath(groupId)).data.memberIds;
+        allow create: if signedIn()
+          && uid == me()
+          && me() in getAfter(groupPath(groupId)).data.memberIds
+          && request.resource.data.keys().hasOnly(['name', 'photoURL', 'joinedAt'])
+          && request.resource.data.name is string && request.resource.data.name.size() <= 100
+          && (request.resource.data.photoURL == null || request.resource.data.photoURL is string)
+          && request.resource.data.joinedAt == request.time;
+        allow update: if false;
+        allow delete: if deletingGroup(groupId) || removingMember(groupId, uid);
+      }
+
+      // Your wish list as this group sees it. You write your own; the only
+      // other person who can read it is whoever drew your name here.
+      match /wishlists/{uid} {
+        allow get: if signedIn() && (uid == me()
+          || get(positionPath(groupId, nextPosition(groupId))).data.uid == uid);
+        allow list: if false;
+        allow delete: if deletingGroup(groupId) || removingMember(groupId, uid);
+        allow create, update: if signedIn()
+          && uid == me()
+          && me() in getAfter(groupPath(groupId)).data.memberIds
+          && request.resource.data.keys().hasOnly(['wishes'])
+          && validWishes(request.resource.data.wishes);
+      }
+
+      // Your seat in the hat. Taken once, together with its position doc
+      // and the count bump; never changed.
+      match /seats/{uid} {
+        allow get: if signedIn() && uid == me();
+        allow create: if (openingHat(groupId)
+            && uid in get(groupPath(groupId)).data.memberIds
+            && request.resource.data.keys().hasOnly(['position'])
+            && request.resource.data.position is int
+            && request.resource.data.position >= 0
+            && request.resource.data.position < get(groupPath(groupId)).data.memberCount)
+          || (signedIn()
+          && uid == me()
+          && me() in get(groupPath(groupId)).data.memberIds
+          && get(groupPath(groupId)).data.status == 'drawn'
+          && request.resource.data.keys().hasOnly(['position'])
+          && request.resource.data.position is int
+          && request.resource.data.position >= 0
+          && request.resource.data.position < get(groupPath(groupId)).data.memberCount
+          && getAfter(positionPath(groupId, request.resource.data.position)).data.uid == me()
+          && getAfter(groupPath(groupId)).data.drawnCount == get(groupPath(groupId)).data.drawnCount + 1);
+        allow list, update: if false;
+        allow delete: if deletingGroup(groupId);
+      }
+
+      // Who sits where. You can read your own seat and the next one (your
+      // person) — nobody can read the whole circle, not even the organizer.
+      // A taken position can't be taken again (that would be an update).
+      match /positions/{n} {
+        allow get: if signedIn()
+          && (get(seatPath(groupId, me())).data.position == int(n)
+            || nextPosition(groupId) == int(n));
+        allow create: if (openingHat(groupId)
+            && request.resource.data.keys().hasOnly(['uid', 'name'])
+            && request.resource.data.uid in get(groupPath(groupId)).data.memberIds
+            && request.resource.data.name is string && request.resource.data.name.size() <= 100
+            && int(n) >= 0 && int(n) < get(groupPath(groupId)).data.memberCount)
+          || (signedIn()
+          && me() in get(groupPath(groupId)).data.memberIds
+          && get(groupPath(groupId)).data.status == 'drawn'
+          && request.resource.data.keys().hasOnly(['uid', 'name'])
+          && request.resource.data.uid == me()
+          && request.resource.data.name is string && request.resource.data.name.size() <= 100
+          && getAfter(seatPath(groupId, me())).data.position == int(n));
+        allow list, update: if false;
+        allow delete: if deletingGroup(groupId);
+      }
+    }
+
+    // Everything else stays locked.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
